@@ -1,0 +1,393 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Recon AI — 4-Way Bank Reconciliation</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">4W</div>
+      <div>
+        <h1>Recon AI</h1>
+        <p class="subtitle">4-Way Bank Reconciliation &amp; Clustered RCA</p>
+      </div>
+    </div>
+    <div class="topbar-meta">
+      <span class="pill {{ 'pill-ok' if groq_live else 'pill-warn' }}">
+        LLM: {{ 'Groq Live (' + groq_model + ')' if groq_live else 'Deterministic Fallback' }}
+      </span>
+      <span class="pill pill-muted">Contract v{{ contract.contract_version }}</span>
+      <a class="btn btn-ghost btn-sm" href="/docs" target="_blank" rel="noopener">OpenAPI Docs</a>
+    </div>
+  </header>
+
+  <nav class="tabs" role="tablist" aria-label="Workspace sections">
+    <button class="tab active" role="tab" aria-selected="true" data-tab="overview">Overview</button>
+    <button class="tab" role="tab" aria-selected="false" data-tab="uploads">1. Uploads &amp; Schema</button>
+    <button class="tab" role="tab" aria-selected="false" data-tab="rules">2. NL Rules</button>
+    <button class="tab" role="tab" aria-selected="false" data-tab="recon">3. 4-Way Match</button>
+    <button class="tab" role="tab" aria-selected="false" data-tab="clusters">4. Cluster RCA</button>
+    <button class="tab" role="tab" aria-selected="false" data-tab="audit">Audit Log</button>
+  </nav>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+  <main class="container">
+    <!-- OVERVIEW -->
+    <section id="panel-overview" class="panel active" role="tabpanel">
+      <div class="kpi-grid">
+        <div class="card kpi">
+          <span class="kpi-label">Normalized Feeds</span>
+          <strong class="kpi-value" id="kpi-feeds">0 / 4</strong>
+          <span class="kpi-sub" id="kpi-batches-sub">0 upload batches</span>
+        </div>
+        <div class="card kpi">
+          <span class="kpi-label">Active Rule Policy</span>
+          <strong class="kpi-value" id="kpi-rule">v1</strong>
+          <span class="kpi-sub" id="kpi-rule-sub">Loading…</span>
+        </div>
+        <div class="card kpi">
+          <span class="kpi-label">Latest Match Rate</span>
+          <strong class="kpi-value" id="kpi-match-rate">—</strong>
+          <span class="kpi-sub" id="kpi-match-sub">No runs yet</span>
+        </div>
+        <div class="card kpi">
+          <span class="kpi-label">Unmatched Exposure</span>
+          <strong class="kpi-value" id="kpi-exposure">—</strong>
+          <span class="kpi-sub" id="kpi-cluster-sub">0 RCA clusters</span>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Manual Reconciliation Workflow</h2>
+        <ol class="stepper">
+          <li><strong>Manual Upload:</strong> Upload CSV, XLSX, Parquet, TXT, MT940, or ISO 20022 XML across all 4 feeds. Duplicates are blocked via SHA-256 and bad rows are quarantined.</li>
+          <li><strong>AI Schema Agent:</strong> Run PII-masked inference (headers + &le;5 sample rows) with regex RRN detection, then confirm &amp; normalize into <code>canonical_transactions</code>.</li>
+          <li><strong>NL Rule Configurator:</strong> Translate plain English policies into bounded rule revisions under maker-checker approval (<code>PENDING_APPROVAL &rarr; ACTIVE</code>).</li>
+          <li><strong>4-Way Engine:</strong> Execute deterministic Passes 1–4 (Exact, Tolerance/Fee/Midnight, Batch/Reversal, Reason Classification).</li>
+          <li><strong>Clustered RCA:</strong> Group exceptions deterministically and call Groq once per cluster for grounded root-cause hypotheses &amp; action plans.</li>
+        </ol>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>Recent Reconciliation Runs</h2>
+          <button class="btn btn-primary btn-sm" id="btn-refresh-overview">Refresh</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Label</th>
+                <th>Rule</th>
+                <th>Groups</th>
+                <th>Match</th>
+                <th>Partial</th>
+                <th>Unmatch</th>
+                <th>Rate</th>
+                <th>Exposure</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody id="overview-runs-body">
+              <tr><td colspan="9" class="empty">No reconciliation runs yet.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- UPLOADS & SCHEMA -->
+    <section id="panel-uploads" class="panel" role="tabpanel" hidden>
+      <div class="card">
+        <h2>Manual File Upload</h2>
+        <form id="upload-form" class="form-grid">
+          <label>
+            Feed Type
+            <select name="feed_type" required>
+              <option value="gateway">Payment Gateway / Card Switch (gateway)</option>
+              <option value="core_banking">Core Banking / Subledger (core_banking)</option>
+              <option value="gl_erp">General Ledger / ERP (gl_erp)</option>
+              <option value="settlement">Clearing &amp; Settlement (settlement)</option>
+            </select>
+          </label>
+          <label>
+            File (CSV, XLSX, Parquet, TXT, MT940, XML)
+            <input type="file" name="file" required accept=".csv,.xlsx,.xls,.parquet,.txt,.mt940,.sta,.xml,.tsv,.psv" />
+          </label>
+          <label>
+            Uploaded By
+            <input type="text" name="uploaded_by" value="analyst" required />
+          </label>
+          <label class="checkbox-inline">
+            <input type="checkbox" name="allow_duplicate" />
+            Allow duplicate SHA-256 override
+          </label>
+          <div class="form-actions">
+            <button type="submit" class="btn btn-primary">Upload File</button>
+          </div>
+        </form>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>Uploaded Batches</h2>
+          <button class="btn btn-ghost btn-sm" id="btn-refresh-uploads">Refresh</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Feed</th>
+                <th>Filename</th>
+                <th>Format</th>
+                <th>SHA-256</th>
+                <th>Valid / Quar.</th>
+                <th>Status</th>
+                <th>LLM Source</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="uploads-body">
+              <tr><td colspan="8" class="empty">No files uploaded yet.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card" id="schema-editor-card" hidden>
+        <div class="card-head">
+          <h2 id="schema-editor-title">Confirm Schema Mapping</h2>
+          <button class="btn btn-ghost btn-sm" id="btn-close-schema">Close</button>
+        </div>
+        <p class="muted" id="schema-rationale"></p>
+        <div class="form-grid compact">
+          <label>
+            Amount Unit
+            <select id="schema-amount-unit">
+              <option value="major">major (e.g., 1250.50)</option>
+              <option value="minor">minor (cents/paise, /100)</option>
+            </select>
+          </label>
+          <label>
+            RRN Source Column (optional)
+            <input type="text" id="schema-rrn-col" placeholder="e.g., narrative" />
+          </label>
+          <label>
+            RRN Extraction Regex (optional)
+            <input type="text" id="schema-rrn-regex" placeholder="(?&lt;!\d)(\d{12})(?!\d)" />
+          </label>
+          <label>
+            Actor
+            <input type="text" id="schema-actor" value="analyst" />
+          </label>
+        </div>
+        <label class="block-label">
+          Column Mapping JSON (<code>canonical_field &rarr; source_header</code>)
+          <textarea id="schema-mapping-json" rows="9"></textarea>
+        </label>
+        <div class="form-actions">
+          <button class="btn btn-primary" id="btn-confirm-schema">Confirm &amp; Normalize Rows</button>
+        </div>
+      </div>
+
+      <div class="card" id="quarantine-card" hidden>
+        <div class="card-head">
+          <h2 id="quarantine-title">Quarantined Rows</h2>
+          <button class="btn btn-ghost btn-sm" id="btn-close-quarantine">Close</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Row #</th><th>Error Code</th><th>Reason</th><th>Raw Line</th></tr>
+            </thead>
+            <tbody id="quarantine-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- NL RULES -->
+    <section id="panel-rules" class="panel" role="tabpanel" hidden>
+      <div class="split-grid">
+        <div class="card">
+          <h2>Natural Language Rule Configurator</h2>
+          <form id="nl-rule-form" class="stack">
+            <label>
+              Policy Name
+              <input type="text" name="name" placeholder="e.g., Festive Card MDR Tolerance" />
+            </label>
+            <label>
+              Plain English Rule Description
+              <textarea name="natural_language" rows="4" required>Allow a 1-day timing difference around midnight and up to 1.5% card processing fee variance</textarea>
+            </label>
+            <label>
+              Maker (Created By)
+              <input type="text" name="created_by" value="maker_analyst" required />
+            </label>
+            <button type="submit" class="btn btn-primary">Parse to PENDING_APPROVAL</button>
+          </form>
+        </div>
+
+        <div class="card">
+          <h2>Contract Guardrail Bounds</h2>
+          <ul class="bounds-list">
+            {% for key, val in contract.rule_bounds.items() %}
+              {% if val is mapping and 'min' in val %}
+                <li><code>{{ key }}</code><span>min {{ val.min }} · max {{ val.max }} · default {{ val.default }}</span></li>
+              {% endif %}
+            {% endfor %}
+          </ul>
+          <p class="muted small">Out-of-bounds values proposed by the LLM or user are automatically clamped with audit warnings. Maker-checker enforces <code>approved_by != created_by</code>.</p>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>Rule Revisions (Maker-Checker)</h2>
+          <label class="inline-checker">
+            Checker ID: <input type="text" id="checker-id" value="checker_lead" />
+          </label>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Ver</th>
+                <th>Name</th>
+                <th>Status</th>
+                <th>Timing / Fee / Abs</th>
+                <th>Maker &rarr; Checker</th>
+                <th>Source</th>
+                <th>Warnings</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="rules-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4-WAY RECON -->
+    <section id="panel-recon" class="panel" role="tabpanel" hidden>
+      <div class="card">
+        <h2>Run 4-Way Reconciliation</h2>
+        <form id="run-form" class="form-grid">
+          <label>
+            Run Label
+            <input type="text" name="run_label" placeholder="e.g., EOD Settlement Cycle" />
+          </label>
+          <label>
+            Rule Revision (blank = ACTIVE)
+            <select name="rule_revision_id" id="run-rule-select">
+              <option value="">Use ACTIVE rule</option>
+            </select>
+          </label>
+          <label>
+            Triggered By
+            <input type="text" name="actor" value="analyst" />
+          </label>
+          <div class="form-actions">
+            <button type="submit" class="btn btn-primary">Execute 4-Way Engine</button>
+          </div>
+        </form>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>Run Breakdown</h2>
+          <select id="active-run-select" aria-label="Select reconciliation run"></select>
+        </div>
+        <div id="run-summary-bars" class="summary-grid">
+          <p class="empty">Select or execute a reconciliation run.</p>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>Reconciliation Results</h2>
+          <div class="filters">
+            <select id="filter-status" aria-label="Filter by status">
+              <option value="">All Statuses</option>
+              {% for st in contract.match_statuses %}
+                <option value="{{ st }}">{{ st }}</option>
+              {% endfor %}
+            </select>
+            <select id="filter-reason" aria-label="Filter by reason code">
+              <option value="">All Reason Codes</option>
+              {% for rc in contract.unmatch_reason_codes %}
+                <option value="{{ rc }}">{{ rc }}</option>
+              {% endfor %}
+            </select>
+            <input type="text" id="filter-rrn" placeholder="Search RRN…" />
+            <button class="btn btn-ghost btn-sm" id="btn-filter-results">Apply</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>RRN</th>
+                <th>Channel</th>
+                <th>Status</th>
+                <th>Pass</th>
+                <th>Reason Code</th>
+                <th>GW / Core / GL / Settle</th>
+                <th>Var %</th>
+                <th>&Delta; Hrs</th>
+                <th>Window</th>
+              </tr>
+            </thead>
+            <tbody id="results-body">
+              <tr><td colspan="9" class="empty">No results loaded.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- CLUSTER RCA -->
+    <section id="panel-clusters" class="panel" role="tabpanel" hidden>
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Clustered, Grounded AI Investigation</h2>
+            <p class="muted small">Exceptions are deterministically grouped by <code>(reason_code, feed_gap, variance_bucket, time_window)</code>. Groq is called strictly <strong>once per cluster</strong>.</p>
+          </div>
+          <div class="filters">
+            <select id="cluster-run-select" aria-label="Select run for investigation"></select>
+            <button class="btn btn-primary" id="btn-investigate">Investigate Clusters</button>
+          </div>
+        </div>
+      </div>
+      <div id="clusters-container" class="cluster-grid">
+        <div class="card"><p class="empty">Run reconciliation, then click <strong>Investigate Clusters</strong>.</p></div>
+      </div>
+    </section>
+
+    <!-- AUDIT LOG -->
+    <section id="panel-audit" class="panel" role="tabpanel" hidden>
+      <div class="card">
+        <div class="card-head">
+          <h2>Immutable Audit Trail</h2>
+          <button class="btn btn-ghost btn-sm" id="btn-refresh-audit">Refresh</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Timestamp</th><th>Actor</th><th>Action</th><th>Entity</th><th>Details</th></tr>
+            </thead>
+            <tbody id="audit-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

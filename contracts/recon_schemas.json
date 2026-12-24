@@ -1,0 +1,122 @@
+{
+  "contract_version": "1.0.0",
+  "platform": "Recon AI - 4-Way Bank Reconciliation Platform",
+  "feed_types": {
+    "gateway": {
+      "label": "Payment Gateway / Card Switch",
+      "description": "High-volume authorization and clearing logs from digital/POS channels (amounts may be in minor units such as cents).",
+      "default_amount_unit": "minor",
+      "required_canonical_fields": ["amount", "txn_timestamp"],
+      "key_fields": ["rrn", "external_txn_id"]
+    },
+    "core_banking": {
+      "label": "Core Banking / Channel Subledger",
+      "description": "Internal transaction and customer/merchant account postings.",
+      "default_amount_unit": "major",
+      "required_canonical_fields": ["amount", "txn_timestamp"],
+      "key_fields": ["rrn", "external_txn_id"]
+    },
+    "gl_erp": {
+      "label": "General Ledger (GL / ERP)",
+      "description": "Approved accounting journal entries, batch postings, and revenue/fee postings.",
+      "default_amount_unit": "major",
+      "required_canonical_fields": ["amount", "txn_timestamp"],
+      "key_fields": ["rrn", "batch_ref", "external_txn_id"]
+    },
+    "settlement": {
+      "label": "Clearing & Settlement Statement",
+      "description": "Settled cash lines (CSV/TXT/MT940/ISO 20022 XML) where the 12-digit RRN/URN may be embedded in unstructured narratives.",
+      "default_amount_unit": "major",
+      "required_canonical_fields": ["amount", "txn_timestamp"],
+      "key_fields": ["rrn", "external_txn_id"]
+    }
+  },
+  "canonical_fields": [
+    "external_txn_id",
+    "rrn",
+    "amount",
+    "fee_amount",
+    "net_amount",
+    "currency",
+    "txn_timestamp",
+    "value_date",
+    "direction",
+    "merchant_id",
+    "branch_code",
+    "account_code",
+    "channel",
+    "batch_ref",
+    "card_pan_masked",
+    "narrative",
+    "status_raw"
+  ],
+  "supported_file_formats": ["csv", "xlsx", "parquet", "txt", "mt940", "sta", "xml"],
+  "match_statuses": ["MATCH", "PARTIAL_MATCH", "UNMATCH"],
+  "match_passes": [
+    "PASS_1_EXACT",
+    "PASS_2_TOLERANCE",
+    "PASS_3_BATCH_OR_REVERSAL",
+    "PASS_4_UNMATCHED"
+  ],
+  "unmatch_reason_codes": [
+    "NONE",
+    "MISSING_IN_GATEWAY",
+    "MISSING_IN_CORE",
+    "MISSING_IN_GL",
+    "MISSING_IN_SETTLEMENT",
+    "DROPPED_BATCH",
+    "TIMING_CUTOFF_EXCEEDED",
+    "FEE_VARIANCE_EXCEEDED",
+    "AMOUNT_MISMATCH",
+    "CURRENCY_MISMATCH",
+    "REVERSAL_OR_CHARGEBACK",
+    "DUPLICATE_ENTRY",
+    "UNMAPPED_BRANCH_OR_ACCOUNT",
+    "INVALID_OR_MISSING_RRN"
+  ],
+  "variance_buckets": [
+    "NONE",
+    "WITHIN_0_5_PCT",
+    "0_5_TO_1_5_PCT",
+    "1_5_TO_5_PCT",
+    "OVER_5_PCT",
+    "FULL_MISSING"
+  ],
+  "rule_statuses": [
+    "PENDING_APPROVAL",
+    "ACTIVE",
+    "REJECTED",
+    "SUPERSEDED"
+  ],
+  "rule_bounds": {
+    "timing_window_days": { "min": 0, "max": 7, "default": 1 },
+    "fee_variance_pct": { "min": 0.0, "max": 5.0, "default": 1.5 },
+    "absolute_amount_tolerance": { "min": 0.0, "max": 50.0, "default": 0.5 },
+    "midnight_cutoff_hour_utc": { "min": 0, "max": 23, "default": 23 },
+    "midnight_grace_minutes": { "min": 0, "max": 360, "default": 120 },
+    "max_batch_size": { "min": 2, "max": 500, "default": 100 },
+    "allow_batch_aggregation": { "default": true },
+    "allow_reversal_pairing": { "default": true },
+    "enable_fee_deduction_match": { "default": true },
+    "currencies": ["INR", "USD", "EUR", "GBP", "AED"],
+    "channels": ["CARD_POS", "CARD_ECOM", "UPI", "NEFT", "RTGS", "IMPS", "ALL"]
+  },
+  "rrn_regex_patterns": [
+    "(?<!\\d)(\\d{12})(?!\\d)",
+    "(?:RRN|URN|REF|UTR)[:/\\s-]*([A-Z0-9]{10,16})"
+  ],
+  "investigation_output_fields": [
+    "root_cause_hypothesis",
+    "confidence",
+    "financial_impact",
+    "recommended_actions",
+    "evidence_refs"
+  ],
+  "pii_masking_policy": {
+    "mask_pan_regex": "\\b(?:\\d[ -]*?){13,19}\\b",
+    "mask_account_regex": "\\b\\d{9,18}\\b",
+    "mask_email_regex": "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}",
+    "max_sample_rows_to_llm": 5,
+    "llm_calls_per_cluster": 1
+  }
+}

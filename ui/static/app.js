@@ -3,6 +3,7 @@
     batches: [],
     rules: [],
     runs: [],
+    canonicalFields: [],
     activeSchemaBatchId: null,
     activeRunId: null,
   };
@@ -77,11 +78,13 @@
   });
 
   async function refreshAll() {
-    const [batches, rules, runs] = await Promise.all([
+    const [contract, batches, rules, runs] = await Promise.all([
+      state.canonicalFields.length ? Promise.resolve({ canonical_fields: state.canonicalFields }) : api("/api/contract"),
       api("/api/uploads"),
       api("/api/rules"),
       api("/api/runs"),
     ]);
+    state.canonicalFields = contract.canonical_fields || [];
     state.batches = batches;
     state.rules = rules;
     state.runs = runs;
@@ -205,15 +208,72 @@
     });
   }
 
-  function openSchemaEditor(batch) {
+  async function openSchemaEditor(batch) {
     state.activeSchemaBatchId = batch.id;
-    const p = batch.proposed_mapping_json || batch.confirmed_mapping_json || {};
-    document.getElementById("schema-editor-title").textContent = `Confirm Schema — ${batch.feed_type}: ${batch.original_filename}`;
-    document.getElementById("schema-rationale").textContent = p.rationale || `Source: ${batch.schema_llm_source || "manual"}`;
+    let detail = batch;
+    try {
+      detail = await api(`/api/uploads/${batch.id}`);
+    } catch (_e) { /* fall back to list payload */ }
+    const p = detail.proposed_mapping_json || detail.confirmed_mapping_json || {};
+    const headers = detail.headers_json || [];
+    const sampleRows = detail.sample_rows || [];
+    const colMap = p.column_mapping || {};
+
+    // Build reverse lookup: source_header -> canonical_field
+    const srcToCanon = {};
+    Object.entries(colMap).forEach(([canon, src]) => { srcToCanon[src] = canon; });
+
+    document.getElementById("schema-editor-title").textContent = `Verify & Confirm Schema — ${detail.feed_type}: ${detail.original_filename}`;
+    document.getElementById("schema-rationale").textContent = p.rationale || `Source: ${detail.schema_llm_source || "manual"}`;
     document.getElementById("schema-amount-unit").value = p.amount_unit || "major";
     document.getElementById("schema-rrn-col").value = p.rrn_source_column || "";
     document.getElementById("schema-rrn-regex").value = p.rrn_extraction_regex || "";
-    document.getElementById("schema-mapping-json").value = JSON.stringify(p.column_mapping || {}, null, 2);
+
+    const banner = document.getElementById("schema-header-banner");
+    if (p.headers_detected === false) {
+      banner.textContent = "No headers detected in this file — columns were inferred from sample cell values (col_1..col_N). Please verify each mapping below and override any dropdown before confirming.";
+      banner.hidden = false;
+    } else if (p.needs_manual_verification) {
+      banner.textContent = "Low-confidence or incomplete mapping — please review and adjust the dropdowns below before normalizing.";
+      banner.hidden = false;
+    } else {
+      banner.hidden = true;
+    }
+
+    const fieldOptions = state.canonicalFields.length
+      ? state.canonicalFields
+      : ["external_txn_id", "rrn", "amount", "fee_amount", "net_amount", "currency", "txn_timestamp", "value_date", "direction", "merchant_id", "branch_code", "account_code", "channel", "batch_ref", "card_pan_masked", "narrative", "status_raw"];
+
+    const tbody = document.getElementById("schema-mapping-rows");
+    tbody.innerHTML = headers.map((h) => {
+      const samples = sampleRows.slice(0, 3).map((r) => r[h]).filter((v) => v !== null && v !== undefined && String(v).trim() !== "").slice(0, 3);
+      const selectedCanon = srcToCanon[h] || "";
+      return `
+        <tr>
+          <td><code>${esc(h)}</code></td>
+          <td class="mono small">${samples.length ? samples.map((s) => esc(String(s).slice(0, 48))).join(" · ") : '<span class="muted">—</span>'}</td>
+          <td>
+            <select class="map-select" data-src-col="${esc(h)}">
+              <option value="">(Ignore / Unmapped)</option>
+              ${fieldOptions.map((f) => `<option value="${esc(f)}" ${f === selectedCanon ? "selected" : ""}>${esc(f)}</option>`).join("")}
+            </select>
+          </td>
+        </tr>
+      `;
+    }).join("");
+
+    const syncJsonFromDropdowns = () => {
+      const nextMap = {};
+      tbody.querySelectorAll(".map-select").forEach((sel) => {
+        if (sel.value) nextMap[sel.value] = sel.dataset.srcCol;
+      });
+      document.getElementById("schema-mapping-json").value = JSON.stringify(nextMap, null, 2);
+    };
+
+    tbody.querySelectorAll(".map-select").forEach((sel) => {
+      sel.addEventListener("change", syncJsonFromDropdowns);
+    });
+    document.getElementById("schema-mapping-json").value = JSON.stringify(colMap, null, 2);
     document.getElementById("schema-editor-card").hidden = false;
   }
 

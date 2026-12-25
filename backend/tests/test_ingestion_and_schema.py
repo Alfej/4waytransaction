@@ -73,3 +73,93 @@ def test_pii_masking_before_llm():
     safe_rows = mask_sample_rows_for_llm(rows, max_rows=5)
     assert len(safe_rows) == 5
     assert "4111111111111111" not in str(safe_rows)
+
+
+def test_headerless_csv_single_numeric_and_value_inference(db_session):
+    # Only 1 numeric column (1250.50); date, id, currency, channel must trigger headerless detection
+    csv_bytes = (
+        "GW001,2026-12-23T10:00:00Z,1250.50,INR,CARD_POS,635800000001\n"
+        "GW002,2026-12-23T11:00:00Z,2400.00,INR,UPI,635800000002\n"
+    ).encode("utf-8")
+
+    b = ingest_manual_upload(db_session, feed_type="gateway", filename="no_header.csv", raw_bytes=csv_bytes)
+    assert b.headers_json == ["col_1", "col_2", "col_3", "col_4", "col_5", "col_6"]
+    assert b.row_count_valid == 2  # row 1 was NOT swallowed as header
+
+    b = infer_batch_schema(db_session, batch=b)
+    prop = b.proposed_mapping_json
+    assert prop["headers_detected"] is False
+    assert prop["needs_manual_verification"] is True
+    cm = prop["column_mapping"]
+    assert cm["external_txn_id"] == "col_1"
+    assert cm["txn_timestamp"] == "col_2"
+    assert cm["amount"] == "col_3"
+    assert cm["currency"] == "col_4"
+    assert cm["channel"] == "col_5"
+    assert cm["rrn"] == "col_6"
+
+
+def test_headerless_pipe_txt_and_xlsx(db_session):
+    import io
+    import pandas as pd
+
+    txt_bytes = (
+        "STL001|2026-12-23T12:00:00Z|999.50|INR|CLEARING/UPI/REF 635800000011\n"
+        "STL002|2026-12-23T12:05:00Z|1200.00|INR|CLEARING/CARD_POS/REF 635800000012\n"
+    ).encode("utf-8")
+    b_txt = ingest_manual_upload(db_session, feed_type="settlement", filename="no_header.txt", raw_bytes=txt_bytes)
+    assert b_txt.headers_json == ["col_1", "col_2", "col_3", "col_4", "col_5"]
+    assert b_txt.row_count_valid == 2
+    b_txt = infer_batch_schema(db_session, batch=b_txt)
+    p_txt = b_txt.proposed_mapping_json
+    assert p_txt["headers_detected"] is False
+    assert p_txt["column_mapping"]["narrative"] == "col_5"
+    assert p_txt["rrn_source_column"] == "col_5"
+    assert p_txt["rrn_extraction_regex"] is not None
+
+    # Headerless Excel XLSX
+    df = pd.DataFrame([
+        ["CB001", "635800000021", 500.25, "2026-12-23 14:00:00", "DR", "BR101"],
+        ["CB002", "635800000022", 750.00, "2026-12-23 14:05:00", "CR", "BR102"],
+    ])
+    buf = io.BytesIO()
+    df.to_excel(buf, index=False, header=False)
+    b_xlsx = ingest_manual_upload(db_session, feed_type="core_banking", filename="no_header.xlsx", raw_bytes=buf.getvalue())
+    assert b_xlsx.headers_json == ["col_1", "col_2", "col_3", "col_4", "col_5", "col_6"]
+    assert b_xlsx.row_count_valid == 2
+    b_xlsx = infer_batch_schema(db_session, batch=b_xlsx)
+    p_xlsx = b_xlsx.proposed_mapping_json
+    assert p_xlsx["headers_detected"] is False
+    assert p_xlsx["column_mapping"]["rrn"] == "col_2"
+    assert p_xlsx["column_mapping"]["amount"] == "col_3"
+    assert p_xlsx["column_mapping"]["direction"] == "col_5"
+
+
+def test_schema_agent_sends_2_few_shot_examples_and_max_5_masked_rows(db_session):
+    captured = {}
+
+    class _SpyLLM:
+        def call_json(self, _sys_prompt, user_payload, temperature=0.0):
+            captured.update(user_payload)
+            return {
+                "column_mapping": {"external_txn_id": "col_1", "amount": "col_2", "txn_timestamp": "col_3"},
+                "amount_unit": "major",
+                "confidence": 0.78,
+                "rationale": "Mapped from few-shot examples and value shapes.",
+            }, "groq:spy"
+
+    csv_bytes = "\n".join(
+        f"GW{i:03d},{100 + i}.00,2026-12-23T10:0{i}:00Z,63580000000{i}"
+        for i in range(8)
+    ).encode("utf-8")
+    b = ingest_manual_upload(db_session, feed_type="gateway", filename="many_rows_no_hdr.csv", raw_bytes=csv_bytes)
+    b = infer_batch_schema(db_session, batch=b, llm_client=_SpyLLM())
+
+    assert len(captured["few_shot_examples"]) == 2
+    assert len(captured["masked_sample_rows"]) == 5
+    assert captured["headers_detected"] is False
+    # RRN shape preserved in synthetic col_4 without exposing full raw 12-digit number
+    assert "635800000000" not in str(captured["masked_sample_rows"])
+    assert "RRN_63XXXXXXXX00" in str(captured["masked_sample_rows"])
+    assert b.proposed_mapping_json["needs_manual_verification"] is True
+

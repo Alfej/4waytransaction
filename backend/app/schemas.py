@@ -6,6 +6,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from app.constants import RULE_NUMERIC_FIELDS
 from app.contract import load_contract
 
 
@@ -26,14 +27,7 @@ class RuleConfig(BaseModel):
     @model_validator(mode="after")
     def validate_contract_bounds(self) -> RuleConfig:
         bounds = load_contract()["rule_bounds"]
-        for field_name in (
-            "timing_window_days",
-            "fee_variance_pct",
-            "absolute_amount_tolerance",
-            "midnight_cutoff_hour_utc",
-            "midnight_grace_minutes",
-            "max_batch_size",
-        ):
+        for field_name in RULE_NUMERIC_FIELDS:
             spec = bounds[field_name]
             val = getattr(self, field_name)
             if val < spec["min"] or val > spec["max"]:
@@ -56,6 +50,8 @@ class SchemaMappingProposal(BaseModel):
     rrn_source_column: str | None = None
     date_format_hint: str | None = None
     confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+    headers_detected: bool = Field(default=True)
+    needs_manual_verification: bool = Field(default=False)
     rationale: str = ""
 
     @field_validator("amount_unit")

@@ -8,6 +8,15 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
+from app.constants import (
+    MAX_PROMPT_LENGTH,
+    RULE_BOOLEAN_FIELDS,
+    RULE_NUMERIC_FIELDS,
+    RULE_STATUS_ACTIVE,
+    RULE_STATUS_PENDING,
+    RULE_STATUS_REJECTED,
+    RULE_STATUS_SUPERSEDED,
+)
 from app.contract import load_contract
 from app.guardrails import ANTI_INJECTION_SYSTEM_SUFFIX, PromptInjectionError, validate_nl_prompt
 from app.llm_client import GroqJSONClient
@@ -19,7 +28,7 @@ from app.services.audit import log_audit
 
 def ensure_default_active_rule(db: Session) -> RuleRevision:
     active = db.execute(
-        select(RuleRevision).where(RuleRevision.status == "ACTIVE").order_by(RuleRevision.version.desc())
+        select(RuleRevision).where(RuleRevision.status == RULE_STATUS_ACTIVE).order_by(RuleRevision.version.desc())
     ).scalars().first()
     if active:
         return active
@@ -43,7 +52,7 @@ def ensure_default_active_rule(db: Session) -> RuleRevision:
         name="Default 4-Way Policy v1",
         description_nl="Default baseline: 1-day timing window around midnight cutoff, up to 1.5% fee variance, batch aggregation and reversal pairing enabled.",
         config_json=default_cfg.model_dump(),
-        status="ACTIVE",
+        status=RULE_STATUS_ACTIVE,
         created_by="system",
         approved_by="system",
         llm_source="contract_default",
@@ -68,14 +77,7 @@ def _clamp_with_warnings(raw_cfg: dict[str, Any]) -> tuple[RuleConfig, list[str]
     warnings: list[str] = []
     candidate = RuleConfig().model_dump()
 
-    for key in (
-        "timing_window_days",
-        "fee_variance_pct",
-        "absolute_amount_tolerance",
-        "midnight_cutoff_hour_utc",
-        "midnight_grace_minutes",
-        "max_batch_size",
-    ):
+    for key in RULE_NUMERIC_FIELDS:
         if key in raw_cfg and raw_cfg[key] is not None:
             spec = bounds[key]
             val = raw_cfg[key]
@@ -91,7 +93,7 @@ def _clamp_with_warnings(raw_cfg: dict[str, Any]) -> tuple[RuleConfig, list[str]
                 val = spec["max"]
             candidate[key] = val
 
-    for bkey in ("allow_batch_aggregation", "allow_reversal_pairing", "enable_fee_deduction_match"):
+    for bkey in RULE_BOOLEAN_FIELDS:
         if bkey in raw_cfg and isinstance(raw_cfg[bkey], bool):
             candidate[bkey] = raw_cfg[bkey]
 
@@ -179,7 +181,7 @@ def parse_nl_rule_to_pending(
 
     # Defense-in-depth input guardrail (static rules + optional Groq Llama Prompt Guard 2)
     try:
-        guard = validate_nl_prompt(natural_language, max_length=2000)
+        guard = validate_nl_prompt(natural_language, max_length=MAX_PROMPT_LENGTH)
     except PromptInjectionError as exc:
         log_audit(
             db,
@@ -225,7 +227,7 @@ def parse_nl_rule_to_pending(
         name=name or f"NL Policy Revision v{next_ver}",
         description_nl=guard.sanitized_text,
         config_json=validated_cfg.model_dump(),
-        status="PENDING_APPROVAL",
+        status=RULE_STATUS_PENDING,
         created_by=created_by,
         llm_source=source_tag,
         validation_warnings_json=warnings,
@@ -262,16 +264,16 @@ def approve_rule_revision(
     rule = db.get(RuleRevision, rule_id)
     if not rule:
         raise LookupError(f"RuleRevision '{rule_id}' not found")
-    if rule.status != "PENDING_APPROVAL":
-        raise ValueError(f"Only PENDING_APPROVAL rules can be approved (current status: {rule.status})")
+    if rule.status != RULE_STATUS_PENDING:
+        raise ValueError(f"Only {RULE_STATUS_PENDING} rules can be approved (current status: {rule.status})")
 
     if get_settings().enforce_maker_checker and approved_by.strip().lower() == rule.created_by.strip().lower():
         raise PermissionError("Maker-checker violation: approver must differ from creator.")
 
     # Supersede currently ACTIVE rule(s)
-    active_rules = db.execute(select(RuleRevision).where(RuleRevision.status == "ACTIVE")).scalars().all()
+    active_rules = db.execute(select(RuleRevision).where(RuleRevision.status == RULE_STATUS_ACTIVE)).scalars().all()
     for prev in active_rules:
-        prev.status = "SUPERSEDED"
+        prev.status = RULE_STATUS_SUPERSEDED
         log_audit(
             db,
             actor=approved_by,
@@ -281,7 +283,7 @@ def approve_rule_revision(
             details={"superseded_by": rule.id, "version": prev.version},
         )
 
-    rule.status = "ACTIVE"
+    rule.status = RULE_STATUS_ACTIVE
     rule.approved_by = approved_by
     rule.approved_at = datetime.now(timezone.utc)
 
@@ -308,10 +310,10 @@ def reject_rule_revision(
     rule = db.get(RuleRevision, rule_id)
     if not rule:
         raise LookupError(f"RuleRevision '{rule_id}' not found")
-    if rule.status != "PENDING_APPROVAL":
-        raise ValueError(f"Only PENDING_APPROVAL rules can be rejected (current status: {rule.status})")
+    if rule.status != RULE_STATUS_PENDING:
+        raise ValueError(f"Only {RULE_STATUS_PENDING} rules can be rejected (current status: {rule.status})")
 
-    rule.status = "REJECTED"
+    rule.status = RULE_STATUS_REJECTED
     rule.rejected_by = rejected_by
     rule.rejection_reason = reason
 

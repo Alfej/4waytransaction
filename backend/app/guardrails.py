@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from app.config import get_settings
+from app.constants import MAX_PROMPT_LENGTH
 
 logger = logging.getLogger(__name__)
 
@@ -91,7 +92,7 @@ class GuardrailResult:
     classifier_score: float | None = None
 
 
-def sanitize_untrusted_text(text: str, *, max_length: int = 2000, redact_patterns: bool = False) -> str:
+def sanitize_untrusted_text(text: str, *, max_length: int = MAX_PROMPT_LENGTH, redact_patterns: bool = False) -> str:
     """Strip invisible/control characters, normalize whitespace, optionally redact injection phrases."""
     if not text:
         return ""
@@ -193,7 +194,7 @@ def _run_groq_prompt_guard(text: str, *, client_factory=None) -> tuple[float | N
 def validate_nl_prompt(
     text: str,
     *,
-    max_length: int = 2000,
+    max_length: int = MAX_PROMPT_LENGTH,
     client_factory=None,
 ) -> GuardrailResult:
     """Validate an analyst's natural-language rule prompt before passing it to an LLM.

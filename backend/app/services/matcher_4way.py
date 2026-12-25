@@ -8,18 +8,24 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.constants import (
+    AMOUNT_QUANT,
+    BATCH_STATUS_NORMALIZED,
+    EXACT_AMOUNT_DIFF_TOLERANCE,
+    FEED_TYPES as FEEDS,
+    MATCH_STATUS_MATCH,
+    MATCH_STATUS_PARTIAL,
+    MATCH_STATUS_UNMATCH,
+    MISSING_REASON_BY_FEED as MISSING_CODE_BY_FEED,
+    PASS_1_EXACT,
+    PASS_2_TOLERANCE,
+    PASS_3_BATCH_OR_REVERSAL,
+    PASS_4_UNMATCHED,
+)
 from app.models import CanonicalTransaction, ReconResult, ReconRun, RuleRevision, UploadBatch
 from app.schemas import RuleConfig
 from app.services.audit import log_audit
 from app.services.rule_engine import ensure_default_active_rule
-
-FEEDS = ("gateway", "core_banking", "gl_erp", "settlement")
-MISSING_CODE_BY_FEED = {
-    "gateway": "MISSING_IN_GATEWAY",
-    "core_banking": "MISSING_IN_CORE",
-    "gl_erp": "MISSING_IN_GL",
-    "settlement": "MISSING_IN_SETTLEMENT",
-}
 
 
 def _to_utc(dt: datetime) -> datetime:
@@ -69,7 +75,7 @@ def _select_transactions_for_run(db: Session, batch_ids: list[str] | None) -> li
 
     # Default: pick latest NORMALIZED batch for each feed_type (or all normalized batches if multiple files uploaded per feed)
     norm_batches = db.execute(
-        select(UploadBatch).where(UploadBatch.status == "NORMALIZED").order_by(UploadBatch.created_at.desc())
+        select(UploadBatch).where(UploadBatch.status == BATCH_STATUS_NORMALIZED).order_by(UploadBatch.created_at.desc())
     ).scalars().all()
     selected_ids: list[str] = []
     seen_feeds: set[str] = set()
@@ -237,17 +243,17 @@ def run_4way_reconciliation(
 
         present_amts = [a for a in (gw_amt, core_amt, gl_amt, settle_amt) if a is not None]
         if len(present_amts) >= 2:
-            variance_amt = (max(present_amts) - min(present_amts)).quantize(Decimal("0.0001"))
+            variance_amt = (max(present_amts) - min(present_amts)).quantize(AMOUNT_QUANT)
         else:
-            variance_amt = expected_amt.quantize(Decimal("0.0001"))
+            variance_amt = expected_amt.quantize(AMOUNT_QUANT)
 
         variance_pct = round(float((variance_amt / expected_amt) * Decimal("100")), 4) if expected_amt > 0 else 0.0
         if missing and len(present) == 1:
             variance_pct = 100.0
 
         reasons: list[str] = []
-        match_status = "UNMATCH"
-        match_pass = "PASS_4_UNMATCHED"
+        match_status = MATCH_STATUS_UNMATCH
+        match_pass = PASS_4_UNMATCHED
         evidence: dict[str, Any] = {
             "rrn": rrn,
             "present_feeds": present,
@@ -272,11 +278,11 @@ def run_4way_reconciliation(
             and not dup_feeds
             and not has_reversal
             and len(currencies) == 1
-            and variance_amt <= Decimal("0.01")
+            and variance_amt <= EXACT_AMOUNT_DIFF_TOLERANCE
             and timing_diff_hours <= 24.0
         ):
-            match_status = "MATCH"
-            match_pass = "PASS_1_EXACT"
+            match_status = MATCH_STATUS_MATCH
+            match_pass = PASS_1_EXACT
             evidence["check"] = "Exact RRN, currency, and amount match across all 4 feeds"
 
         # PASS 2: Tolerance match (fee variance + timing/midnight window)
@@ -291,8 +297,8 @@ def run_4way_reconciliation(
             )
             and timing_diff_hours <= max_timing_hours_allowed
         ):
-            match_status = "MATCH"
-            match_pass = "PASS_2_TOLERANCE"
+            match_status = MATCH_STATUS_MATCH
+            match_pass = PASS_2_TOLERANCE
             evidence["check"] = "Matched within configured fee variance and midnight cutoff window"
             evidence["applied_fee_tolerance_pct"] = cfg.fee_variance_pct
             evidence["applied_timing_hours_limit"] = round(max_timing_hours_allowed, 2)
@@ -301,24 +307,24 @@ def run_4way_reconciliation(
         elif batch_gl_matched and not dup_feeds and not has_reversal and len(currencies) == 1:
             if variance_amt <= abs_tol or (cfg.enable_fee_deduction_match and variance_pct <= cfg.fee_variance_pct):
                 if timing_diff_hours <= max_timing_hours_allowed:
-                    match_status = "MATCH"
-                    match_pass = "PASS_3_BATCH_OR_REVERSAL"
+                    match_status = MATCH_STATUS_MATCH
+                    match_pass = PASS_3_BATCH_OR_REVERSAL
                     missing = []
                     evidence["check"] = "Matched via GL many-to-one batch aggregation"
 
         elif has_reversal:
-            match_pass = "PASS_3_BATCH_OR_REVERSAL"
+            match_pass = PASS_3_BATCH_OR_REVERSAL
             reasons.append("REVERSAL_OR_CHARGEBACK")
             # Check if reversal nets out cleanly across gateway/core/settlement
             if cfg.allow_reversal_pairing and not missing:
-                match_status = "PARTIAL_MATCH"
+                match_status = MATCH_STATUS_PARTIAL
                 evidence["check"] = "Reversal/chargeback paired across feeds; awaiting settlement netting confirmation"
             else:
-                match_status = "UNMATCH"
+                match_status = MATCH_STATUS_UNMATCH
                 evidence["check"] = "Unresolved reversal or chargeback detected"
 
         # PASS 4: Deterministic classification of remaining exceptions
-        if match_status != "MATCH" and not reasons:
+        if match_status != MATCH_STATUS_MATCH and not reasons:
             if dup_feeds:
                 reasons.append("DUPLICATE_ENTRY")
                 evidence["duplicate_feeds"] = dup_feeds
@@ -358,20 +364,20 @@ def run_4way_reconciliation(
 
             # Decide PARTIAL_MATCH vs UNMATCH
             if missing and len(present) >= 2 and "DROPPED_BATCH" not in reasons and "DUPLICATE_ENTRY" not in reasons:
-                match_status = "PARTIAL_MATCH"
+                match_status = MATCH_STATUS_PARTIAL
             elif not missing and "FEE_VARIANCE_EXCEEDED" in reasons and "TIMING_CUTOFF_EXCEEDED" not in reasons:
-                match_status = "PARTIAL_MATCH"
+                match_status = MATCH_STATUS_PARTIAL
             else:
-                match_status = "UNMATCH"
+                match_status = MATCH_STATUS_UNMATCH
 
-        primary_reason = "NONE" if match_status == "MATCH" else reasons[0]
-        v_bucket = _variance_bucket(variance_pct, missing) if match_status != "MATCH" else "NONE"
+        primary_reason = "NONE" if match_status == MATCH_STATUS_MATCH else reasons[0]
+        v_bucket = _variance_bucket(variance_pct, missing) if match_status != MATCH_STATUS_MATCH else "NONE"
 
         status_counter[match_status] += 1
         pass_counter[match_pass] += 1
         reason_counter[primary_reason] += 1
         total_gross += expected_amt
-        if match_status != "MATCH":
+        if match_status != MATCH_STATUS_MATCH:
             total_variance += variance_amt
 
         results_to_insert.append(
@@ -395,8 +401,8 @@ def run_4way_reconciliation(
                 "core_amount": core_amt,
                 "gl_amount": gl_amt,
                 "settlement_amount": settle_amt,
-                "expected_amount": expected_amt.quantize(Decimal("0.0001")),
-                "settled_amount": settled_amt.quantize(Decimal("0.0001")) if settled_amt is not None else None,
+                "expected_amount": expected_amt.quantize(AMOUNT_QUANT),
+                "settled_amount": settled_amt.quantize(AMOUNT_QUANT) if settled_amt is not None else None,
                 "variance_amount": variance_amt,
                 "variance_pct": variance_pct,
                 "timing_diff_hours": timing_diff_hours,
@@ -409,9 +415,9 @@ def run_4way_reconciliation(
     # Orphan transactions with missing/unparseable RRN
     for o in orphan_no_rrn:
         missing = [f for f in FEEDS if f != o.feed_type]
-        amt = Decimal(o.amount).quantize(Decimal("0.0001"))
-        status_counter["UNMATCH"] += 1
-        pass_counter["PASS_4_UNMATCHED"] += 1
+        amt = Decimal(o.amount).quantize(AMOUNT_QUANT)
+        status_counter[MATCH_STATUS_UNMATCH] += 1
+        pass_counter[PASS_4_UNMATCHED] += 1
         reason_counter["INVALID_OR_MISSING_RRN"] += 1
         total_gross += amt
         total_variance += amt
@@ -422,8 +428,8 @@ def run_4way_reconciliation(
                 "rrn": None,
                 "channel": o.channel,
                 "batch_ref": o.batch_ref,
-                "match_status": "UNMATCH",
-                "match_pass": "PASS_4_UNMATCHED",
+                "match_status": MATCH_STATUS_UNMATCH,
+                "match_pass": PASS_4_UNMATCHED,
                 "unmatch_reason_code": "INVALID_OR_MISSING_RRN",
                 "reason_codes_json": ["INVALID_OR_MISSING_RRN"],
                 "present_feeds_json": [o.feed_type],
@@ -454,9 +460,9 @@ def run_4way_reconciliation(
         db.bulk_insert_mappings(ReconResult, results_to_insert)
 
     total_groups = len(results_to_insert)
-    matched = status_counter["MATCH"]
-    partial = status_counter["PARTIAL_MATCH"]
-    unmatched = status_counter["UNMATCH"]
+    matched = status_counter[MATCH_STATUS_MATCH]
+    partial = status_counter[MATCH_STATUS_PARTIAL]
+    unmatched = status_counter[MATCH_STATUS_UNMATCH]
     match_rate = round((matched / total_groups) * 100.0, 2) if total_groups > 0 else 0.0
 
     run.total_groups = total_groups
@@ -464,8 +470,8 @@ def run_4way_reconciliation(
     run.partial_match_count = partial
     run.unmatched_count = unmatched
     run.match_rate_pct = match_rate
-    run.total_gross_amount = total_gross.quantize(Decimal("0.0001"))
-    run.total_variance_amount = total_variance.quantize(Decimal("0.0001"))
+    run.total_gross_amount = total_gross.quantize(AMOUNT_QUANT)
+    run.total_variance_amount = total_variance.quantize(AMOUNT_QUANT)
     run.status = "COMPLETED"
     run.completed_at = datetime.now(timezone.utc)
     run.summary_json = {

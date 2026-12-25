@@ -3,12 +3,16 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from app.constants import (
+    DEFAULT_MAX_SAMPLE_ROWS_TO_LLM,
+    RRN_12_RE,
+    SYNTHETIC_HEADER_RE,
+)
 from app.contract import load_contract
 
 _PAN_RE = re.compile(r"\b(?:\d[ -]*?){13,19}\b")
 _ACCT_RE = re.compile(r"\b\d{9,18}\b")
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
-_RRN_12_RE = re.compile(r"(?<!\d)(\d{12})(?!\d)")
 
 _SENSITIVE_KEY_HINTS = ("pan", "card", "account", "acct", "iban", "email", "phone", "mobile", "customer")
 _NARRATIVE_KEY_HINTS = ("narr", "desc", "memo", "rem", "text", "info", "detail")
@@ -38,7 +42,7 @@ def mask_text_pii(text: str, preserve_rrn: bool = True) -> str:
             saved_rrns[token] = m.group(1)
             return token
 
-        masked = _RRN_12_RE.sub(_stash, masked)
+        masked = RRN_12_RE.sub(_stash, masked)
 
     masked = _EMAIL_RE.sub("[MASKED_EMAIL]", masked)
 
@@ -68,7 +72,7 @@ def mask_text_pii(text: str, preserve_rrn: bool = True) -> str:
 
 def mask_sample_rows_for_llm(rows: list[dict[str, Any]], max_rows: int | None = None) -> list[dict[str, Any]]:
     policy = load_contract().get("pii_masking_policy", {})
-    limit = max_rows or int(policy.get("max_sample_rows_to_llm", 5))
+    limit = max_rows or int(policy.get("max_sample_rows_to_llm", DEFAULT_MAX_SAMPLE_ROWS_TO_LLM))
     safe_rows: list[dict[str, Any]] = []
     for row in rows[:limit]:
         clean: dict[str, Any] = {}
@@ -86,7 +90,9 @@ def mask_sample_rows_for_llm(rows: list[dict[str, Any]], max_rows: int | None = 
                     clean[k] = f"MASKED_XXXX{digits[-4:]}"
                 else:
                     clean[k] = mask_text_pii(sv, preserve_rrn=False)
-            elif any(h in kl for h in _NARRATIVE_KEY_HINTS):
+            elif any(h in kl for h in _NARRATIVE_KEY_HINTS) or SYNTHETIC_HEADER_RE.match(k.strip()):
+                # Preserve 12-digit RRN shape (masked) in narrative & headerless col_N cells
+                # so the LLM can still distinguish RRNs from PANs/accounts/amounts.
                 clean[k] = mask_text_pii(sv, preserve_rrn=True)[:180]
             else:
                 clean[k] = mask_text_pii(sv, preserve_rrn=False)[:120]

@@ -7,6 +7,7 @@ import time
 from typing import Any
 
 from app.config import get_settings
+from app.constants import DETERMINISTIC_FALLBACK_TAG
 
 logger = logging.getLogger(__name__)
 
@@ -80,7 +81,7 @@ class GroqJSONClient:
         """Try primary Groq model, then fallback Groq models; return (parsed_json_or_none, source_tag)."""
         if not self.is_configured:
             logger.info("GROQ_API_KEY not set; using deterministic fallback")
-            return None, "deterministic_fallback"
+            return None, DETERMINISTIC_FALLBACK_TAG
 
         if self._client_factory is not None:
             client = self._client_factory()
@@ -89,7 +90,7 @@ class GroqJSONClient:
                 from openai import OpenAI  # imported lazily so unit tests work cleanly without key
             except ImportError:
                 logger.warning("openai SDK not installed; using deterministic fallback")
-                return None, "deterministic_fallback"
+                return None, DETERMINISTIC_FALLBACK_TAG
 
             client = OpenAI(
                 api_key=self.settings.groq_api_key.strip(),
@@ -147,4 +148,4 @@ class GroqJSONClient:
             models,
             last_err,
         )
-        return None, "deterministic_fallback"
+        return None, DETERMINISTIC_FALLBACK_TAG

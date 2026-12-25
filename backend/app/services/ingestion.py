@@ -16,16 +16,111 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
+from app.constants import (
+    AMOUNT_QUANT,
+    BATCH_STATUS_DUPLICATE_BLOCKED,
+    BATCH_STATUS_NORMALIZED,
+    BATCH_STATUS_UPLOADED,
+    DATA_DATE_FULL_RE,
+    DATA_ID_RE,
+    DEFAULT_CHANNEL,
+    DEFAULT_CURRENCY,
+    HEADER_WORD_HINTS,
+    KNOWN_CHANNELS,
+    KNOWN_CURRENCIES,
+    KNOWN_DIRECTIONS,
+    KNOWN_STATUSES,
+    NUMERIC_FLEX_RE,
+    RRN_12_RE,
+    RRN_TOKEN_RE,
+    are_headers_synthetic,
+)
 from app.contract import load_contract
 from app.models import CanonicalTransaction, QuarantinedRow, RawRow, UploadBatch
 from app.pii import mask_card_pan, mask_text_pii
 from app.services.audit import log_audit
 
-_RRN_12_RE = re.compile(r"(?<!\d)(\d{12})(?!\d)")
-_RRN_TOKEN_RE = re.compile(r"(?:RRN|URN|REF|UTR)[:/\s-]*([A-Z0-9]{10,16})", re.IGNORECASE)
 _MT940_61_RE = re.compile(
     r"^:61:(\d{6})(\d{4})?([CD]R?|RC|RD)([A-Z])?([\d,\.]+)([A-Z0-9]{4})(.*)$"
 )
+
+
+def _cell_looks_like_data(val: Any) -> bool:
+    if val is None:
+        return False
+    if isinstance(val, (int, float, Decimal, datetime, date, pd.Timestamp)):
+        return True
+    s = str(val).strip()
+    if not s:
+        return False
+    su = s.upper()
+    if NUMERIC_FLEX_RE.fullmatch(s):
+        return True
+    if DATA_DATE_FULL_RE.fullmatch(s):
+        return True
+    if DATA_ID_RE.fullmatch(s):
+        return True
+    if su in KNOWN_CURRENCIES or su in KNOWN_CHANNELS or su in KNOWN_DIRECTIONS or su in KNOWN_STATUSES:
+        return True
+    digits = re.sub(r"\D", "", s)
+    if 12 <= len(digits) <= 19 and len(digits) >= len(s) - 3:
+        return True
+    if "/" in s and RRN_12_RE.search(s):
+        return True
+    if "@" in s and "." in s:
+        return True
+    return False
+
+
+def _cell_looks_like_header(val: Any) -> bool:
+    if val is None or isinstance(val, (int, float, Decimal, datetime, date, pd.Timestamp)):
+        return False
+    s = str(val).strip()
+    if not s or len(s) > 40:
+        return False
+    if _cell_looks_like_data(s):
+        return False
+    # Clean identifier-like label (e.g., "auth_time", "Posted Date", "txn_ref")
+    if re.fullmatch(r"[A-Za-z][A-Za-z0-9_ .-]*", s):
+        tokens = [t for t in re.split(r"[\s_.-]+", s.lower()) if t]
+        if any(t in HEADER_WORD_HINTS for t in tokens):
+            return True
+        if not re.search(r"\d{2,}", s):
+            return True
+    return False
+
+
+def _looks_like_data_row(row_vals: list[Any], second_row_vals: list[Any] | None = None) -> bool:
+    """Determine if the first non-empty row in a tabular file is data rather than column headers."""
+    non_empty = [v for v in row_vals if v is not None and str(v).strip() != ""]
+    if not non_empty:
+        return False
+    data_hits = sum(1 for v in non_empty if _cell_looks_like_data(v))
+    header_hits = sum(1 for v in non_empty if _cell_looks_like_header(v))
+    # Explicit header keyword matches win unless data signals dominate strongly
+    explicit_kw_hits = sum(
+        1 for v in non_empty
+        if isinstance(v, str)
+        and not _cell_looks_like_data(v)
+        and any(t in HEADER_WORD_HINTS for t in re.split(r"[\s_.-]+", v.strip().lower()))
+    )
+    if explicit_kw_hits >= 2 and data_hits == 0:
+        return False
+    if data_hits >= 2:
+        return True
+    if data_hits >= 1 and explicit_kw_hits == 0 and header_hits <= len(non_empty) // 2:
+        return True
+    if second_row_vals:
+        sec_non_empty = [v for v in second_row_vals if v is not None and str(v).strip() != ""]
+        if len(sec_non_empty) == len(non_empty) and len(non_empty) >= 2:
+            # Check if every non-numeric cell type matches row 2 (strong indicator of no header)
+            same_data_mask = sum(
+                1 for a, b in zip(row_vals, second_row_vals)
+                if _cell_looks_like_data(a) == _cell_looks_like_data(b) and _cell_looks_like_data(a)
+            )
+            if same_data_mask >= 1 and explicit_kw_hits == 0:
+                return True
+    return False
 
 
 def compute_sha256(data: bytes) -> str:
@@ -87,10 +182,7 @@ def _parse_csv_or_txt(raw_bytes: bytes, delimiter: str | None = None) -> tuple[l
             delimiter = max(counts, key=counts.get) if max(counts.values()) > 0 else ","
 
     reader = csv.reader(io.StringIO(text), delimiter=delimiter)
-    raw_headers: list[str] | None = None
-    headers: list[str] = []
-    valid_rows: list[dict[str, Any]] = []
-
+    raw_rows_list: list[tuple[int, list[str]]] = []
     for row_num, cols in enumerate(reader, start=1):
         raw_line = delimiter.join(cols)
         if not cols or all(c.strip() == "" for c in cols):
@@ -98,18 +190,25 @@ def _parse_csv_or_txt(raw_bytes: bytes, delimiter: str | None = None) -> tuple[l
         if "\ufffd" in raw_line or "\x00" in raw_line:
             quarantined.append((row_num, raw_line[:500], "CORRUPTED_BYTES", "Row contains null or undecodable replacement bytes."))
             continue
-        if raw_headers is None:
-            # Heuristic: check if first row looks like headerless numeric data
-            if len(cols) >= 3 and sum(1 for c in cols if re.fullmatch(r"-?\d+(?:\.\d+)?", c.strip())) >= 2:
-                headers = [f"col_{i+1}" for i in range(len(cols))]
-                raw_headers = headers
-                row_dict = {headers[i]: _clean_cell(cols[i]) for i in range(len(cols))}
-                valid_rows.append(row_dict)
-                continue
-            raw_headers = [c.strip() or f"col_{i+1}" for i, c in enumerate(cols)]
-            headers = raw_headers
-            continue
+        raw_rows_list.append((row_num, cols))
 
+    if not raw_rows_list:
+        raise ValueError("Uploaded file contains no readable rows")
+
+    first_row = raw_rows_list[0][1]
+    second_row = raw_rows_list[1][1] if len(raw_rows_list) > 1 else None
+    is_headerless = _looks_like_data_row(first_row, second_row)
+
+    if is_headerless:
+        headers = [f"col_{i+1}" for i in range(len(first_row))]
+        data_rows = raw_rows_list
+    else:
+        headers = [c.strip() or f"col_{i+1}" for i, c in enumerate(first_row)]
+        data_rows = raw_rows_list[1:]
+
+    valid_rows: list[dict[str, Any]] = []
+    for row_num, cols in data_rows:
+        raw_line = delimiter.join(cols)
         if len(cols) != len(headers):
             quarantined.append(
                 (
@@ -231,11 +330,29 @@ def _parse_xml_bytes(raw_bytes: bytes) -> tuple[list[str], list[dict[str, Any]],
 
 def _parse_xlsx_bytes(raw_bytes: bytes) -> tuple[list[str], list[dict[str, Any]], list[tuple[int, str, str, str]]]:
     q: list[tuple[int, str, str, str]] = []
-    df = pd.read_excel(io.BytesIO(raw_bytes), dtype=object)
-    headers = [str(c).strip() or f"col_{i+1}" for i, c in enumerate(df.columns)]
-    df.columns = headers
+    # Read with header=None first so we can explicitly detect whether row 1 is headers or data
+    df_raw = pd.read_excel(io.BytesIO(raw_bytes), header=None, dtype=object)
+    df_raw = df_raw.dropna(how="all")
+    if df_raw.empty:
+        raise ValueError("Uploaded Excel file is empty")
+
+    first_vals = [_clean_cell(v) for v in df_raw.iloc[0].tolist()]
+    second_vals = [_clean_cell(v) for v in df_raw.iloc[1].tolist()] if len(df_raw) > 1 else None
+    is_headerless = _looks_like_data_row(first_vals, second_vals)
+
+    if is_headerless:
+        headers = [f"col_{i+1}" for i in range(len(first_vals))]
+        data_df = df_raw
+        start_row = 1
+    else:
+        headers = [str(v).strip() if v is not None and str(v).strip() else f"col_{i+1}" for i, v in enumerate(first_vals)]
+        data_df = df_raw.iloc[1:]
+        start_row = 2
+
+    data_df = data_df.copy()
+    data_df.columns = headers
     rows: list[dict[str, Any]] = []
-    for idx, rec in enumerate(df.to_dict(orient="records"), start=2):
+    for idx, rec in enumerate(data_df.to_dict(orient="records"), start=start_row):
         cleaned = {k: _clean_cell(v) for k, v in rec.items()}
         if all(v is None for v in cleaned.values()):
             continue
@@ -249,7 +366,12 @@ def _parse_xlsx_bytes(raw_bytes: bytes) -> tuple[list[str], list[dict[str, Any]]
 def _parse_parquet_bytes(raw_bytes: bytes) -> tuple[list[str], list[dict[str, Any]], list[tuple[int, str, str, str]]]:
     q: list[tuple[int, str, str, str]] = []
     df = pd.read_parquet(io.BytesIO(raw_bytes))
-    headers = [str(c).strip() for c in df.columns]
+    raw_cols = [str(c).strip() for c in df.columns]
+    # Normalize generic integer/Unnamed Parquet column names to col_1..col_N
+    if are_headers_synthetic(raw_cols):
+        headers = [f"col_{i+1}" for i in range(len(raw_cols))]
+    else:
+        headers = [c or f"col_{i+1}" for i, c in enumerate(raw_cols)]
     df.columns = headers
     rows: list[dict[str, Any]] = []
     for idx, rec in enumerate(df.to_dict(orient="records"), start=1):
@@ -302,7 +424,7 @@ def ingest_manual_upload(
     existing = db.execute(
         select(UploadBatch).where(
             UploadBatch.file_sha256 == file_sha256,
-            UploadBatch.status != "DUPLICATE_BLOCKED",
+            UploadBatch.status != BATCH_STATUS_DUPLICATE_BLOCKED,
         ).order_by(UploadBatch.created_at.asc())
     ).scalars().first()
 
@@ -313,7 +435,7 @@ def ingest_manual_upload(
             file_format=detect_file_format(filename),
             file_sha256=file_sha256,
             file_size_bytes=len(raw_bytes),
-            status="DUPLICATE_BLOCKED",
+            status=BATCH_STATUS_DUPLICATE_BLOCKED,
             is_duplicate=True,
             duplicate_of_batch_id=existing.id,
             uploaded_by=uploaded_by,
@@ -347,7 +469,7 @@ def ingest_manual_upload(
         file_format=fmt,
         file_sha256=file_sha256,
         file_size_bytes=len(raw_bytes),
-        status="UPLOADED",
+        status=BATCH_STATUS_UPLOADED,
         is_duplicate=bool(existing),
         duplicate_of_batch_id=existing.id if existing else None,
         row_count_raw=len(valid_rows) + len(quarantined_tuples),
@@ -415,7 +537,7 @@ def _parse_decimal(value: Any, *, minor_units: bool = False) -> Decimal:
         raise ValueError(f"Invalid amount '{value}'") from exc
     if minor_units:
         dec = dec / Decimal("100")
-    return dec.quantize(Decimal("0.0001"))
+    return dec.quantize(AMOUNT_QUANT)
 
 
 def _parse_timestamp(value: Any, date_hint: str | None = None) -> datetime:
@@ -445,7 +567,7 @@ def extract_rrn(
     if raw_rrn is not None and str(raw_rrn).strip():
         cand = str(raw_rrn).strip().upper()
         # If the dedicated column already looks clean, keep it
-        m_12 = _RRN_12_RE.search(cand)
+        m_12 = RRN_12_RE.search(cand)
         if m_12:
             return m_12.group(1), "COLUMN"
         if len(cand) >= 6:
@@ -461,10 +583,10 @@ def extract_rrn(
                     return grp.strip().upper(), "REGEX_NARRATIVE"
             except re.error:
                 pass
-        m_tok = _RRN_TOKEN_RE.search(text)
+        m_tok = RRN_TOKEN_RE.search(text)
         if m_tok:
             return m_tok.group(1).strip().upper(), "REGEX_NARRATIVE"
-        m_12 = _RRN_12_RE.search(text)
+        m_12 = RRN_12_RE.search(text)
         if m_12:
             return m_12.group(1).strip().upper(), "REGEX_NARRATIVE"
 
@@ -525,7 +647,7 @@ def normalize_batch_transactions(
             net_amount = (
                 _parse_decimal(net_raw, minor_units=is_minor)
                 if net_raw not in (None, "")
-                else (amount - abs(fee_amount)).quantize(Decimal("0.0001"))
+                else (amount - abs(fee_amount)).quantize(AMOUNT_QUANT)
             )
 
             ts_raw = _get(p, "txn_timestamp") or _get(p, "value_date")
@@ -555,8 +677,8 @@ def normalize_batch_transactions(
             pan_masked = mask_card_pan(str(pan_raw)) if pan_raw else None
             narrative_masked = mask_text_pii(str(narrative_raw), preserve_rrn=True) if narrative_raw else None
 
-            currency = str(_get(p, "currency") or "INR").upper()[:8]
-            channel = str(_get(p, "channel") or "CARD_POS").upper()[:32]
+            currency = str(_get(p, "currency") or DEFAULT_CURRENCY).upper()[:8]
+            channel = str(_get(p, "channel") or DEFAULT_CHANNEL).upper()[:32]
             ext_id = str(_get(p, "external_txn_id"))[:128] if _get(p, "external_txn_id") is not None else None
             batch_ref = str(_get(p, "batch_ref"))[:64] if _get(p, "batch_ref") is not None else None
             merchant_id = str(_get(p, "merchant_id"))[:64] if _get(p, "merchant_id") is not None else None
@@ -617,7 +739,7 @@ def normalize_batch_transactions(
     }
     batch.row_count_valid = len(canonical_records)
     batch.row_count_quarantined = db.query(QuarantinedRow).filter(QuarantinedRow.batch_id == batch.id).count()
-    batch.status = "NORMALIZED"
+    batch.status = BATCH_STATUS_NORMALIZED
 
     log_audit(
         db,

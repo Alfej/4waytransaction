@@ -10,6 +10,7 @@ from fastapi.templating import Jinja2Templates
 
 from app.api.routes import router as api_router
 from app.config import get_settings
+from app.constants import DETERMINISTIC_FALLBACK_TAG
 from app.contract import load_contract
 from app.db import SessionLocal, init_db
 from app.services.rule_engine import ensure_default_active_rule
@@ -45,7 +46,7 @@ def create_app() -> FastAPI:
 
         return {
             "status": "ok",
-            "groq_mode": "live" if bool(get_settings().groq_api_key.strip()) else "deterministic_fallback",
+            "groq_mode": "live" if bool(get_settings().groq_api_key.strip()) else DETERMINISTIC_FALLBACK_TAG,
             "groq_model_chain": GroqJSONClient().model_chain(),
             "contract_version": load_contract()["contract_version"],
         }

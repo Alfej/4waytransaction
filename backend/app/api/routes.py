@@ -7,6 +7,7 @@ from sqlalchemy import desc, select
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
+from app.constants import BATCH_STATUS_DUPLICATE_BLOCKED
 from app.contract import load_contract
 from app.db import get_db
 from app.guardrails import PromptInjectionError
@@ -175,8 +176,8 @@ def infer_schema(
     batch = db.get(UploadBatch, batch_id)
     if not batch:
         raise HTTPException(status_code=404, detail="Upload batch not found")
-    if batch.status == "DUPLICATE_BLOCKED":
-        raise HTTPException(status_code=409, detail="Cannot infer schema on a DUPLICATE_BLOCKED batch")
+    if batch.status == BATCH_STATUS_DUPLICATE_BLOCKED:
+        raise HTTPException(status_code=409, detail=f"Cannot infer schema on a {BATCH_STATUS_DUPLICATE_BLOCKED} batch")
     return infer_batch_schema(db, batch=batch, actor=actor)
 
 
@@ -189,8 +190,8 @@ def confirm_schema(
     batch = db.get(UploadBatch, batch_id)
     if not batch:
         raise HTTPException(status_code=404, detail="Upload batch not found")
-    if batch.status == "DUPLICATE_BLOCKED":
-        raise HTTPException(status_code=409, detail="Cannot normalize a DUPLICATE_BLOCKED batch")
+    if batch.status == BATCH_STATUS_DUPLICATE_BLOCKED:
+        raise HTTPException(status_code=409, detail=f"Cannot normalize a {BATCH_STATUS_DUPLICATE_BLOCKED} batch")
     try:
         return normalize_batch_transactions(
             db,

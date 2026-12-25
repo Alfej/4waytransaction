@@ -160,9 +160,10 @@
 
       <div class="card" id="schema-editor-card" hidden>
         <div class="card-head">
-          <h2 id="schema-editor-title">Confirm Schema Mapping</h2>
+          <h2 id="schema-editor-title">Verify &amp; Confirm Schema Mapping</h2>
           <button class="btn btn-ghost btn-sm" id="btn-close-schema">Close</button>
         </div>
+        <div id="schema-header-banner" class="alert-banner" hidden></div>
         <p class="muted" id="schema-rationale"></p>
         <div class="form-grid compact">
           <label>
@@ -174,7 +175,7 @@
           </label>
           <label>
             RRN Source Column (optional)
-            <input type="text" id="schema-rrn-col" placeholder="e.g., narrative" />
+            <input type="text" id="schema-rrn-col" placeholder="e.g., narrative or col_5" />
           </label>
           <label>
             RRN Extraction Regex (optional)
@@ -185,10 +186,22 @@
             <input type="text" id="schema-actor" value="analyst" />
           </label>
         </div>
-        <label class="block-label">
-          Column Mapping JSON (<code>canonical_field &rarr; source_header</code>)
-          <textarea id="schema-mapping-json" rows="9"></textarea>
-        </label>
+        <div class="table-wrap mapping-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Source Column</th>
+                <th>Sample Values (first 3 rows)</th>
+                <th>Map to Canonical Field (editable)</th>
+              </tr>
+            </thead>
+            <tbody id="schema-mapping-rows"></tbody>
+          </table>
+        </div>
+        <details class="raw-json-details">
+          <summary class="small muted">Advanced: View / Edit Mapping JSON (<code>canonical_field &rarr; source_header</code>)</summary>
+          <textarea id="schema-mapping-json" rows="7" style="width:100%; margin-top:0.5rem;"></textarea>
+        </details>
         <div class="form-actions">
           <button class="btn btn-primary" id="btn-confirm-schema">Confirm &amp; Normalize Rows</button>
         </div>

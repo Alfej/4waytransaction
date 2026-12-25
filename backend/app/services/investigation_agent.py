@@ -8,6 +8,14 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.constants import (
+    AMOUNT_QUANT,
+    DEFAULT_CURRENCY,
+    DETERMINISTIC_FALLBACK_TAG,
+    MATCH_STATUS_MATCH,
+    MAX_SAMPLE_IDS_PER_CLUSTER,
+    MONEY_CENT_QUANT,
+)
 from app.guardrails import ANTI_INJECTION_SYSTEM_SUFFIX, sanitize_payload_strings
 from app.llm_client import GroqJSONClient
 from app.models import ExceptionCluster, ReconResult, ReconRun
@@ -113,13 +121,13 @@ def _fallback_rca(
         root_cause_hypothesis=hyp,
         confidence=conf,
         financial_impact={
-            "currency": "INR",
+            "currency": DEFAULT_CURRENCY,
             "total_exposure": round(total_impact, 2),
             "affected_records": record_count,
             "severity": "CRITICAL" if total_impact >= 100000 or record_count >= 100 else ("HIGH" if total_impact >= 10000 else "MEDIUM"),
         },
         recommended_actions=actions,
-        evidence_refs=sample_refs[:8],
+        evidence_refs=sample_refs[:MAX_SAMPLE_IDS_PER_CLUSTER],
     )
 
 
@@ -142,7 +150,7 @@ def investigate_run_clusters(
     exceptions = db.execute(
         select(ReconResult).where(
             ReconResult.run_id == run_id,
-            ReconResult.match_status != "MATCH",
+            ReconResult.match_status != MATCH_STATUS_MATCH,
         )
     ).scalars().all()
 
@@ -199,14 +207,14 @@ def investigate_run_clusters(
         channels = Counter(x.channel for x in items)
         dominant_channel = channels.most_common(1)[0][0]
         batch_refs = sorted({x.batch_ref for x in items if x.batch_ref})[:10]
-        sample_ids = [x.id for x in items[:8]]
-        sample_rrns_masked = [_mask_rrn(x.rrn) for x in items[:8]]
+        sample_ids = [x.id for x in items[:MAX_SAMPLE_IDS_PER_CLUSTER]]
+        sample_rrns_masked = [_mask_rrn(x.rrn) for x in items[:MAX_SAMPLE_IDS_PER_CLUSTER]]
 
         metrics = {
             "record_count": record_count,
-            "total_financial_impact": float(total_impact.quantize(Decimal("0.01"))),
-            "total_variance_amount": float(total_variance.quantize(Decimal("0.01"))),
-            "total_gross_at_risk": float(total_gross_exposure.quantize(Decimal("0.01"))),
+            "total_financial_impact": float(total_impact.quantize(MONEY_CENT_QUANT)),
+            "total_variance_amount": float(total_variance.quantize(MONEY_CENT_QUANT)),
+            "total_gross_at_risk": float(total_gross_exposure.quantize(MONEY_CENT_QUANT)),
             "avg_variance_pct": avg_var_pct,
             "max_timing_diff_hours": max_timing,
             "channel_breakdown": dict(channels),
@@ -256,7 +264,7 @@ def investigate_run_clusters(
                 )
             except Exception:
                 report = fallback_report
-                source_tag = "deterministic_fallback"
+                source_tag = DETERMINISTIC_FALLBACK_TAG
 
         cluster = ExceptionCluster(
             run_id=run_id,
@@ -267,7 +275,7 @@ def investigate_run_clusters(
             time_window=time_window,
             channel=dominant_channel,
             record_count=record_count,
-            total_financial_impact=total_impact.quantize(Decimal("0.0001")),
+            total_financial_impact=total_impact.quantize(AMOUNT_QUANT),
             sample_rrns_json=sample_rrns_masked,
             sample_result_ids_json=sample_ids,
             metrics_json=metrics,
